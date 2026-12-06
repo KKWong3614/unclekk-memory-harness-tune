@@ -1,0 +1,23 @@
+{
+  "_doc": "B2 参考示例：内存+DB 版本行型适配器。记忆存 SQLite 表，快照=version 列自增 + 变更日志表（memory_change_log），无任何版本管理后端/文件快照依赖。形态与 B1 完全不同，用于证明通用性（只有 B1、B2 都通过才判「通用性 dogfood 通过」）。专有系统名只允许出现在 templates/ 与 references/。",
+  "adapter": "db-version-row",
+  "form": "B2-db-snapshot",
+  "implement": {
+    "module_path": "scripts/adapters",
+    "adapter": {
+      "module": "ref_db_snapshot",
+      "class": "DbSnapshotAdapter",
+      "init": {
+        "db_path": "{work_dir}/mem_store.sqlite",
+        "table": "memory_items",
+        "version_col": "version"
+      }
+    },
+    "capabilities_note": "snapshot + diff + trace + edit + score；快照=DB 版本行+变更日志，无文件快照"
+  },
+  "scorer": {"method": "deterministic", "seed": 42, "pass_threshold": 0.5, "rubric": "deterministic-f1"},
+  "capabilities": ["snapshot", "diff", "trace", "edit", "score"],
+  "budget": {"B": 6, "concurrency": 28},
+  "cost": {"alpha_ema": 0.3, "epsilon_uniform": 0.2, "reuse_rho": 0.6},
+  "llm": {"enabled": false, "note": "离线 dogfood 不触网；启用 LLM judge 时须走 Agnes（见 scripts/llm_agnes.py 与 SKILL.md 依赖环境段）"}
+}

@@ -1,0 +1,22 @@
+{
+  "_doc": "B1 参考示例：文件+快照型适配器。记忆存文件，快照=文件复制/内容哈希。'git_backend' 字段仅为默认值示例（可换 content-hash / DB 版本行或直接删除），主脚本不感知、不执行任何版本管理命令。专有系统名只允许出现在 templates/ 与 references/，scripts/ 主路径 grep 不得命中（验收 C-B4）。",
+  "adapter": "file-snapshot",
+  "form": "B1-file-snapshot",
+  "implement": {
+    "module_path": "scripts/adapters",
+    "adapter": {
+      "module": "ref_file_snapshot",
+      "class": "FileSnapshotAdapter",
+      "init": {
+        "store_dir": "{work_dir}/mem_store"
+      }
+    },
+    "capabilities_note": "snapshot + diff + trace + edit + score；diff 默认 content-hash，git_backend 仅示例",
+    "diff": {"backend": "content-hash", "git_backend": "git", "note": "git_backend 仅为默认值示例，主脚本不执行版本管理命令"}
+  },
+  "scorer": {"method": "deterministic", "seed": 42, "pass_threshold": 0.5, "rubric": "deterministic-f1"},
+  "capabilities": ["snapshot", "diff", "trace", "edit", "score"],
+  "budget": {"B": 6, "concurrency": 28},
+  "cost": {"alpha_ema": 0.3, "epsilon_uniform": 0.2, "reuse_rho": 0.6},
+  "llm": {"enabled": false, "note": "离线 dogfood 不触网；启用 LLM judge 时须走 Agnes（见 scripts/llm_agnes.py 与 SKILL.md 依赖环境段）"}
+}

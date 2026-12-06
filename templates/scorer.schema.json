@@ -1,0 +1,33 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Memory Harness 打分器配置",
+  "_doc": "打分器声明。可复现性红线（验收 C-C3）：method=llm-judge 时 rubric 与 seed 为必填，缺一即判「无法判定」并告警，不得静默采信；无 scorer 或用例无 ground_truth → 判「无法判定」（C-C1）。",
+  "type": "object",
+  "required": ["scorer"],
+  "properties": {
+    "scorer": {
+      "type": "object",
+      "required": ["method"],
+      "properties": {
+        "method": {
+          "enum": ["deterministic", "llm-judge", "custom"],
+          "description": "deterministic=确定性规则打分（离线默认）；llm-judge=LLM 判分（须走 Agnes，见 llm_agnes.py）；custom=自定义可调用"
+        },
+        "rubric": {"type": "string", "description": "评分标准；llm-judge 必填（固定 rubric，防随机漂移）"},
+        "seed": {"type": "integer", "description": "随机种子；llm-judge 必填（可复现）；多种子一致性验收用 3 个种子重跑"},
+        "llm": {
+          "type": "object",
+          "description": "仅 method=llm-judge 时生效",
+          "properties": {
+            "provider": {"const": "agnes", "description": "强制 Agnes 平台（OpenAI 兼容端点）；禁止其他厂商默认"},
+            "model": {"type": "string", "default": "agnes-3.0-flash"},
+            "base_url_env": {"type": "string", "default": "AGNES_BASE_URL"},
+            "api_key_env": {"type": "string", "default": "AGNES_API_KEY"},
+            "no_proxy": {"type": "string", "default": "apihub.agnes-ai.com"}
+          }
+        },
+        "custom": {"type": "object", "description": "method=custom 时的实现定位", "properties": {"module": {"type": "string"}, "function": {"type": "string"}}}
+      }
+    }
+  }
+}

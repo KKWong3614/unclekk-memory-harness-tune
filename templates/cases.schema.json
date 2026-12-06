@@ -1,0 +1,37 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Memory Harness 评测用例集",
+  "_doc": "评测输入 schema。ground_truth 缺省 → 打分 fail-closed 判「无法判定」（对应验收 C-C1）。category 用于类别回退单列。sessions 描述记忆构建阶段各 session 写入的条目，驱动会话级 diff 归因。",
+  "type": "object",
+  "required": ["suite", "cases"],
+  "properties": {
+    "suite": {"type": "string", "description": "用例集名，如 B1-file-snapshot"},
+    "min_n": {"type": "integer", "minimum": 1, "description": "显著性判定的最小样本数，缺省 30；n < min_n → 判「证据不足」（C-C2），不硬算显著性"}
+  },
+  "definitions": {
+    "case": {
+      "type": "object",
+      "required": ["case_id", "query", "ground_truth"],
+      "properties": {
+        "case_id": {"type": "string"},
+        "category": {"type": "string", "description": "类别标签，如 multi-session / knowledge-update / information-extraction / summarization，用于回退单列"},
+        "sessions": {
+          "type": "array",
+          "description": "记忆构建轨迹：每个 session 写入/更新的记忆条目；驱动快照+diff",
+          "items": {
+            "type": "object",
+            "required": ["session_id", "writes"],
+            "properties": {
+              "session_id": {"type": "string"},
+              "writes": {"type": "array", "items": {"type": "string"}, "description": "该 session 写入的记忆条目文本"},
+              "deletes": {"type": "array", "items": {"type": "string"}}
+            }
+          }
+        },
+        "query": {"type": "string"},
+        "ground_truth": {"type": ["string", "null"], "description": "标准答案；null 或缺省 → 无法打分"},
+        "retrieval_expected": {"type": "array", "items": {"type": "string"}, "description": "理想情况下检索应命中的记忆条目（可选，辅助归因核对）"}
+      }
+    }
+  }
+}
