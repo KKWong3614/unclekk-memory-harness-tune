@@ -8,11 +8,17 @@
 import json
 import os
 import re
+import time
+import urllib.error
 import urllib.request
 
 DEFAULT_BASE_URL = "https://apihub.agnes-ai.com"
 DEFAULT_MODEL = "agnes-3.0-flash"
 NO_PROXY_TARGETS = ("apihub.agnes-ai.com",)
+# v1.1.0：网络意外自动重试——指数退避，仅对瞬时网络/5xx 错误，凭据/4xx 不重试
+MAX_RETRIES = 3
+RETRY_BASE_DELAY = 0.5
+RETRYABLE_HTTP = frozenset((408, 425, 429, 500, 502, 503, 504))
 
 
 class LLMUnavailable(RuntimeError):
@@ -49,18 +55,42 @@ def chat(messages, model=None, temperature=0.0, timeout=60):
     opener = None
     if any(t in base_url for t in NO_PROXY_TARGETS):
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        if opener is not None:
-            with opener.open(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        else:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-    except LLMUnavailable:
-        raise
-    except Exception as e:
-        raise LLMUnavailable("Agnes 调用失败: %s（key=%s，未落盘）" % (e, mask(api_key)))
-    return data["choices"][0]["message"]["content"]
+
+    def _is_retryable(exc):
+        if isinstance(exc, urllib.error.HTTPError):
+            return exc.code in RETRYABLE_HTTP
+        if isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError)):
+            return True
+        return False
+
+    last = None
+    for attempt in range(MAX_RETRIES):
+        try:
+            if opener is not None:
+                with opener.open(req, timeout=timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+            else:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+            return data["choices"][0]["message"]["content"]
+        except LLMUnavailable:
+            raise  # 凭据/认证类不重试
+        except urllib.error.HTTPError as e:
+            last = e
+            if not _is_retryable(e) or e.code in (401, 403):
+                raise LLMUnavailable(
+                    "Agnes HTTP %s（认证/参数错误，不重试；key=%s 未落盘）"
+                    % (e.code, mask(api_key)))
+        except Exception as e:  # noqa: BLE001 - 网络层兜底
+            last = e
+            if not _is_retryable(e):
+                raise LLMUnavailable("Agnes 调用失败（不可重试）: %s（key=%s 未落盘）"
+                                     % (e, mask(api_key)))
+        if attempt < MAX_RETRIES - 1:
+            time.sleep(RETRY_BASE_DELAY * (2 ** attempt))
+    raise LLMUnavailable(
+        "Agnes 调用失败：重试 %d 次仍不可用: %s（key=%s 未落盘）"
+        % (MAX_RETRIES, last, mask(api_key)))
 
 
 def parse_score(raw):

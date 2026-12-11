@@ -2,7 +2,7 @@
 slug: unclekk-memory-harness-tune
 name: unclekk-memory-harness-tune
 displayName: UncleKK 记忆 harness 通用调优
-version: 1.0.0
+version: 1.1.0
 summary: 给任意有状态记忆系统做"评估驱动的 harness 调优"：失败三分支归因 + 门控候选编辑 + 成本压缩，在少量正式评估内找到更省 token 的配置 | Evaluate-driven harness tuning for any stateful memory system: 3-branch failure attribution + gated candidate edits + cost compression, finding cheaper-token configs within a small formal evaluation budget
 description: 方法只依赖四能力（状态快照+diff、轨迹导出、harness 拆 c/p/θ 可编辑、可复现打分），任何 agent 实现即接入；跨 agent 通用属工程外推、非论文已证 | Depends only on 4 adapter capabilities (snapshot+diff, trace export, c/p/θ harness editing, reproducible scoring); any agent that implements them plugs in. Cross-agent generality is an engineering extrapolation, not proven by the paper
 license: Apache-2.0
@@ -16,7 +16,7 @@ triggers:
 
 # UncleKK 记忆 harness 通用调优
 
-> 版本 1.0.0 ｜ 2026-12-05 ｜ 依据《落地任务书-Agent 记忆 harness 通用调优-2026-12-05.md》v1.0
+> 版本 1.1.0 ｜ 2026-12-11 ｜ 依据《落地任务书-Agent 记忆 harness 通用调优-2026-12-05.md》v1.0
 > 验收规格见 workbuddy outbox《HoMe 通用版验收文档》v1.0。论文内核：HoMe（arXiv:2611.34624，预印本 v1 2026-11-25）。
 
 ## 一句话定位
@@ -70,10 +70,25 @@ triggers:
 
 ```bash
 python scripts/harness_tune.py --selftest
-python scripts/harness_tune.py --dogfood --out ./mht-dogfood
-python scripts/harness_tune.py --run adapter.json --cases cases.json [--scorer scorer.json] [--llm] [--seed 42] [--budget 6]
+python scripts/harness_tune.py --dogfood
 python scripts/harness_tune.py --purity-check
 ```
+
+真实调优（**注意 cases 是位置参数，不是 `--cases`**；v1.1.0 修）：
+
+```bash
+# 直接用成套样例跑通（拷贝 example-run/ 四件套即可改）
+python scripts/harness_tune.py --run templates/example-run/adapter.json \
+  templates/example-run/cases.json \
+  --candidates templates/example-run/candidates.json \
+  --scorer templates/example-run/scorer.json --out ./mht-run
+
+# 通用形式：--run ADAPTER_JSON CASES_JSON [--candidates C.json] [--scorer S.json] [--llm] [--seed 42] [--budget 6] [--out DIR]
+python scripts/harness_tune.py --run adapter.json cases.json [--candidates c.json] [--llm]
+```
+
+> `--dogfood` 不接受 `--out`（输出固定到技能根 `dogfood-out/`）；真实调优用 `--out` 指定报告目录。
+> 输入文件格式见 `templates/example-run/`（adapter/cases/scorer/candidates 四件套，均可直接跑）。
 
 ## 边界与风险（诚实披露，单列成段）
 
@@ -108,6 +123,21 @@ python scripts/harness_tune.py --purity-check
 - **为什么 dogfood 判「调优成功」但论文 LME 分数提升却不显著？** dogfood 是合成记忆系统的机制验证（双后端一致、多种子一致），只证「能跑通」；论文 LME +0.028 未达显著（p=0.25），两者口径不同，不可互相替代。
 - **token 会涨吗？** 目标是「分数涨、token 降」。若某候选 token 显著上升，双维度报告会单列「以分换 token」，不判为免费收益。
 
+## 避坑清单（v1.1.0 汇总，动手前先看这张）
+
+| # | 坑 | 后果 | 正确做法 |
+|---|---|---|---|
+| 1 | 把 cases 写成 `--cases cases.json` | argparse 报 `unrecognized arguments: --cases` | cases 是**位置参数**：`--run adapter.json cases.json` |
+| 2 | 把 `--run` 当成独立开关不接值 | 缺适配器路径，报输入错误 | `--run` 后必须接 adapter JSON 路径 |
+| 3 | 给 `--dogfood` 传 `--out` | 该参数不生效（输出固定 `dogfood-out/`） | 真实调优才用 `--out` |
+| 4 | adapter 的 `store_dir`/`db_path` 指向真实记忆目录 | v1.0 会被清空（**数据丢失**）；v1.1 已 fail-closed 拒绝 | 用 `{work_dir}/mem_store` 占位；确需复用现成存储显式设 `allow_existing_store=true` |
+| 5 | 候选只改 prompt/参数想蒙混过门控 | 探索期（B/2 前）被拒，白跑 | 前 B/2 用改信息流的结构候选（code / config 的 schema/index/top_k/threshold/sort_by/build） |
+| 6 | 无 ground_truth 或 scorer 就想自动打分 | 判「无法判定」，不臆造 | 提供 ground_truth + 确定性 scorer；LLM judge 须 rubric+seed 且带 `--llm` |
+| 7 | 样本 n < min_n 就宣称「调优成功」 | 判「证据不足」，不硬算显著性 | 扩样本到 ≥ min_n（默认 30）或理解该结论边界 |
+| 8 | 把 dogfood「调优成功」当真实 agent 有效证据 | 口径混淆、过度宣称 | dogfood 只证机制跑通（合成系统 + 双后端一致），跨 agent 通用未被论文证明 |
+| 9 | 期望「分数全面提升」 | 报告无此表述 | 双维度如实报；token 显著上升单列「以分换 token」 |
+| 10 | 把答对用例算进失败归因（v1.0 bug） | 归因虚高、误导改哪 | v1.1 先判答对/答错，答对记「通过」不做失败归因 |
+
 ## 审计报告样例（sample audit report）
 
 一份合格调优报告须含：归因三分支表、门控统计（探索期拒绝数/冒烟拒绝数/正式评估次数）、双维度结果（平均分 Δ 与 query token Δ% + 显著性 p + bootstrap CI + 类别回退单列）、强制采样口径声明、三态判定（**调优成功 / 无法判定 / 证据不足**）、LLM 路径（N/A 或 Agnes）、诚实披露。实际样例见 [dogfood-report](references/dogfood-report.md)（B1/B2 双后端 × 3 种子全「调优成功」，universal=true）。
@@ -121,4 +151,10 @@ python scripts/harness_tune.py --purity-check
 
 ## 变更记录
 
+- **v1.1.0**（2026-12-11）：依据 SkillHub 评测报告（4.6/5）做针对性改进，全部本地验证通过（selftest 26/26、dogfood 双后端×3种子 PASS、purity CLEAN、真实 --run 闭环通）。
+  - **修 bug**：① 答对用例不再被误判为失败归因（先判答对/答错，答对记"通过"）；② `--run` 路径曾从 `args.adapter` 取值但属性名为 `run`，导致真实调优必崩——已修；③ 文档命令 `--cases` 实为位置参数，已更正并补成套样例。
+  - **安全**：存储路径护栏——`store_dir`/`db_path` 在工作目录外且非空时 fail-closed 拒绝，不再无条件 `rmtree`/`remove`；确需复用现成存储须显式 `allow_existing_store=true`。
+  - **功能落地**：`concurrency` 真正生效（并发全量验证，每 worker 独立 adapter 实例，force 预置 + ex.map 有序收集保证确定性，多种子一致）；分类别 Δscore/Δtoken 实算单列，替换写死文案。
+  - **健壮性**：输入文件（adapter/cases/scorer/candidates）缺文件/坏 JSON/结构错均给修正指引，不裸抛 traceback；LLM 调用网络意外/5xx 指数退避重试（凭据/4xx 不重试）。
+  - **文档**：新增「避坑清单」10 条汇总；最小示例改为可直接跑的 `templates/example-run/` 四件套。
 - **v1.0.0**（2026-12-05）：首次落地。通用化（B1 文件快照 + B2 DB 版本行双后端）+ 失败三分支归因 + 门控分段 + 成本压缩 + fail-closed 三态；纯标准库统计（环境无 numpy/scipy）；LLM 走 Agnes。按 unclekk-skill-spec 1.1.1 补齐 frontmatter 九字段与规范章节；frontmatter summary/description 中英双语（SkillHub 发布元数据）。

@@ -1,0 +1,47 @@
+{
+  "suite": "example-run",
+  "_doc": "成套输入样例：3 个知识类 + 1 个多会话类 + 1 个构建删除类。ground_truth 必填才能自动打分；category 用于分类回退单列。",
+  "min_n": 30,
+  "cases": [
+    {
+      "case_id": "k1", "category": "knowledge", "query": "storage engine",
+      "ground_truth": "the storage engine is sqlite",
+      "sessions": [
+        {"session_id": "s1", "writes": ["the storage engine is sqlite", "the cache policy is lru"]},
+        {"session_id": "s2", "writes": ["the filler one is a long verbose statement about nothing", "the log level is debug"]}
+      ]
+    },
+    {
+      "case_id": "k2", "category": "knowledge", "query": "cache policy",
+      "ground_truth": "the cache policy is lru",
+      "sessions": [
+        {"session_id": "s1", "writes": ["the storage engine is sqlite", "the cache policy is lru"]},
+        {"session_id": "s2", "writes": ["the filler two is a long verbose statement about nothing", "the log level is debug"]}
+      ]
+    },
+    {
+      "case_id": "m1", "category": "multi-session", "query": "storage log level",
+      "ground_truth": "the storage engine is sqlite and the log level is debug",
+      "sessions": [
+        {"session_id": "s1", "writes": ["the storage engine is sqlite", "the cache policy is lru"]},
+        {"session_id": "s2", "writes": ["the filler three is a long verbose statement", "the log level is debug"]}
+      ]
+    },
+    {
+      "case_id": "k6", "category": "build-delete", "query": "secret value",
+      "ground_truth": "the secret value is 999",
+      "sessions": [
+        {"session_id": "s6_1", "writes": ["the secret value is 999", "the storage engine is sqlite"]},
+        {"session_id": "s6_2", "deletes": ["the secret value is 999"], "writes": ["the log level is debug"]}
+      ]
+    },
+    {
+      "case_id": "k5", "category": "knowledge", "query": "log level",
+      "ground_truth": "the log level is debug",
+      "sessions": [
+        {"session_id": "s1", "writes": ["the storage engine is sqlite", "the cache policy is lru"]},
+        {"session_id": "s2", "writes": ["the filler four is a long verbose statement", "the log level is debug"]}
+      ]
+    }
+  ]
+}

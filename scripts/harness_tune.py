@@ -11,6 +11,10 @@
   - 双维度 + 显著性报告（bootstrap CI / 符号检验，纯标准库，无 numpy / 无 scipy）；
   - fail-closed 三态：调优成功 / 无法判定 / 证据不足（无第四态，禁止"基本通过"）。
 
+v1.1.0 改进：答对用例不计失败归因；存储路径护栏（防误删真实记忆目录）；
+  并发全量验证（concurrency 真正生效、每 worker 独立实例、结果确定）；
+  分类别 Δ 实算单列；输入校验友好报错；LLM 调用指数退避重试。
+
 用法：
   python harness_tune.py --selftest
   python harness_tune.py --dogfood
@@ -144,26 +148,38 @@ def sign_test_p(diffs):
 
 # ---------------------------------------------------------------- 归因（三分支）
 
-def attribute_case(case, trace, has_diff, gt_pred, diff_fn=None):
+def attribute_case(case, trace, has_diff, gt_pred, diff_fn=None, answer_correct=None):
     """失败三分支归因（论文 §A4；构建层用会话 diff 追源 session）。
 
     返回 dict(layer, evidence, source_session, diff, note)。
-    无 ground_truth → 无法判定（fail-closed，不臆测）。
+    **v1.1.0 修复**：本函数只做「失败归因」——答对的 case 一律 layer=None、
+    outcome="passed"，不得进入三分支（旧版把答对用例也算成失败，评测 E 输出准确性 4.0）。
+    调用方须传入 answer_correct（由 scorer + pass_threshold 判定）；未传时回退用
+    gt_pred([answer], gt) 保守判定。无 ground_truth → 无法判定（fail-closed，不臆测）。
     缺 diff 能力 → 构建层仍判出，但明示"能力缺失: diff"，不崩溃、不猜源 session。
     说明：handles[i] 是 sessions[i] 之后的状态，handles[i-1]→handles[i] 的
     变化由 sessions[i] 造成 → 源 session = sessions[i]。
     """
     gt = case.get("ground_truth")
     if not gt:
-        return {"layer": None, "evidence": "无 ground_truth",
+        return {"layer": None, "outcome": "undetermined", "evidence": "无 ground_truth",
                 "source_session": None, "diff": None,
                 "note": "无法判定（fail-closed：无 GT 不臆造）"}
+    # 答对即非失败 → 直接返回 passed，不做失败归因（不得误判为"回答层/检索层/构建层"）
+    if answer_correct is None:
+        answer_correct = gt_pred([trace.get("answer", "")], gt)
+    if answer_correct:
+        return {"layer": None, "outcome": "passed",
+                "evidence": "答案已正确体现 GT（pass_threshold 判定通过）",
+                "source_session": None, "diff": None, "note": None}
     retrieved, memory = trace["retrieved"], trace["memory_state"]
     if gt_pred(retrieved, gt):
-        return {"layer": "回答层", "evidence": "检索结果已含 GT 信息但答案未体现",
+        return {"layer": "回答层", "outcome": "failed",
+                "evidence": "检索结果已含 GT 信息但答案未体现",
                 "source_session": None, "diff": None, "note": None}
     if gt_pred(memory, gt):
-        return {"layer": "检索层", "evidence": "记忆中有 GT 但检索未召回",
+        return {"layer": "检索层", "outcome": "failed",
+                "evidence": "记忆中有 GT 但检索未召回",
                 "source_session": None, "diff": None, "note": None}
     src, diff, note = None, None, "信息从未进入记忆（未找到删除源 session）"
     if not (has_diff and diff_fn is not None):
@@ -181,7 +197,8 @@ def attribute_case(case, trace, has_diff, gt_pred, diff_fn=None):
                 diff = d
                 note = None
                 break
-    return {"layer": "构建层", "evidence": "记忆与检索结果均无 GT 信息",
+    return {"layer": "构建层", "outcome": "failed",
+            "evidence": "记忆与检索结果均无 GT 信息",
             "source_session": src, "diff": diff, "note": note}
 
 
@@ -238,8 +255,15 @@ def ema_sample(n, weights, k, eps, rng):
 # ---------------------------------------------------------------- 调优主流程
 
 class Run:
-    def __init__(self, adapter, cases, scorer, scorer_label, cfg, seed):
+    def __init__(self, adapter, cases, scorer, scorer_label, cfg, seed,
+                 adapter_factory=None):
+        """adapter_factory: 无参可调用，返回独立 adapter 实例（并发全量验证用）。
+
+        v1.1.0：并发验证时每个 worker 用独立实例，避免共享 harness/cache/counters；
+        未传则自动退化为串行（保持旧行为）。
+        """
         self.a = adapter
+        self.adapter_factory = adapter_factory
         self.cases = cases
         self.scorer = scorer
         self.scorer_label = scorer_label
@@ -258,6 +282,20 @@ class Run:
         self.a.reuse_rho = self.cfg["reuse_rho"]
         self._baseline_smoke = 0.0
 
+    @staticmethod
+    def _answer_correct(scorer, score):
+        """用 scorer 的 pass_threshold 判定是否答对；无分数 → None（回退 gt_pred）。
+
+        DeterministicScorer 有 passes()；custom/LLM 闭包可能没有 → 退回 0.5 阈值。
+        """
+        if score is None:
+            return None
+        passes = getattr(scorer, "passes", None)
+        if callable(passes):
+            return bool(passes(score))
+        thr = getattr(scorer, "pass_threshold", 0.5)
+        return score >= thr
+
     # ---- 基线 ----
     def baseline(self):
         results, attribs = {}, {}
@@ -270,7 +308,8 @@ class Run:
                                      "trace": t, "unscorable": unscorable}
             attribs[c["case_id"]] = attribute_case(
                 c, t, self.has_diff,
-                (lambda texts, g: self.a.gt_present(texts, g)), self.diff_fn)
+                (lambda texts, g: self.a.gt_present(texts, g)), self.diff_fn,
+                answer_correct=Run._answer_correct(self.scorer, s))
         sm = [results[c["case_id"]]["score"] for c in
               self.cases[: self.cfg["smoke_n"]]
               if not results[c["case_id"]]["unscorable"]
@@ -383,22 +422,65 @@ class Run:
         force = not self._build_equiv(best_cand)
         if not force:
             force = self.rng.random() >= getattr(self.a, "reuse_rho", 1.0)
-        cand_rows = []
-        for c in self.cases:
-            if c["case_id"] not in scored_ids:
-                continue
-            t = self.a.trace(c, force_build=force)
-            cand_rows.append({"case_id": c["case_id"],
-                              "score": self.scorer(t["answer"], c["ground_truth"]),
-                              "tokens": t["tokens"]})
+        # v1.1.0：并发真正生效——每个 worker 用独立 adapter 实例（独立 work_dir），
+        # 避免共享 harness / build_cache / counters 造成竞态与计数污染。
+        # 确定性保证：force 在并发前一次性算定；每 case 的 trace 与 scorer 纯函数，
+        # ex.map 按输入顺序收集 → 多种子结果与串行逐项一致。
+        conc = max(1, int(self.cfg.get("concurrency", 1)))
+        use_parallel = conc > 1 and self.adapter_factory is not None
+        scored_cases = [c for c in self.cases if c["case_id"] in scored_ids]
+
+        def _eval_one(c):
+            if use_parallel:
+                ad = self.adapter_factory()
+                ad.reuse_rho = getattr(self.a, "reuse_rho", 1.0)
+                ad.apply_patch(best_cand.get("edit") or {},
+                               best_cand.get("side", "prompts"))
+            else:
+                ad = self.a
+            t = ad.trace(c, force_build=force)
+            return {"case_id": c["case_id"],
+                    "score": self.scorer(t["answer"], c["ground_truth"]),
+                    "tokens": t["tokens"]}
+
+        if use_parallel:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=conc) as ex:
+                cand_rows = list(ex.map(_eval_one, scored_cases))
+        else:
+            cand_rows = [_eval_one(c) for c in scored_cases]
         self.a.harness = baseline_h
         self.counters["formal_used"] += 1
+        out["parallel"] = use_parallel
+        out["concurrency"] = conc
         diffs_s, diffs_t, base_toks = [], [], []
+        # v1.1.0：按 category 真实统计分组 Δ（替换写死的"类别回退单列"一句话）
+        cat_of = {c["case_id"]: c.get("category") or "(未标注类别)" for c in self.cases}
+        by_cat = {}
         for r in cand_rows:
             b = base_res[r["case_id"]]
-            diffs_s.append((r["score"] or 0.0) - (b["score"] or 0.0))
-            diffs_t.append(r["tokens"] - b["tokens"])
+            ds = (r["score"] or 0.0) - (b["score"] or 0.0)
+            dt = r["tokens"] - b["tokens"]
+            diffs_s.append(ds)
+            diffs_t.append(dt)
             base_toks.append(b["tokens"])
+            cat = cat_of.get(r["case_id"], "(未标注类别)")
+            g = by_cat.setdefault(cat, {"n": 0, "ds": 0.0, "dt": 0.0, "bt": 0.0})
+            g["n"] += 1
+            g["ds"] += ds
+            g["dt"] += dt
+            g["bt"] += b["tokens"]
+        out["by_category"] = {}
+        for cat, g in by_cat.items():
+            cat_base_tok = g["bt"] / g["n"] if g["n"] else 0.0
+            cat_ds = g["ds"] / g["n"] if g["n"] else 0.0
+            out["by_category"][cat] = {
+                "n": g["n"],
+                "mean_score_delta": round(cat_ds, 4),
+                "mean_token_delta_pct": round(100.0 * (g["dt"] / g["n"]) / cat_base_tok, 1)
+                if cat_base_tok else 0.0,
+                "regressed": cat_ds < -0.01,
+            }
         n = len(diffs_s)
         out["n"] = n
         mean_ds = sum(diffs_s) / n if n else 0.0
@@ -457,13 +539,16 @@ def write_report(path, run, base_res, attribs, verify, meta):
              (run.a.counters.get("builds", 0), run.a.counters.get("reuses", 0)))
     L.append("")
     L.append("## 2. 归因（三分支 + 会话 diff）")
-    L.append("| case | 失败层 | 证据 | 源 session | 备注 |")
-    L.append("|---|---|---|---|---|")
+    L.append("> 先判答对/答错：答对 case 记「通过」，**不做失败归因**；仅失败 case 进入三分支。")
+    L.append("| case | 结果 | 失败层 | 证据 | 源 session | 备注 |")
+    L.append("|---|---|---|---|---|---|")
     for cid, at in attribs.items():
         ds = "-" + str(at.get("source_session")) if at.get("source_session") else "—"
-        L.append("| %s | %s | %s | %s | %s |" %
-                 (cid, at.get("layer") or "无法判定",
-                  at.get("evidence", ""), ds, at.get("note") or ""))
+        status = {"passed": "通过（答对）", "undetermined": "无法判定",
+                  "failed": "失败"}.get(at.get("outcome"), "失败")
+        layer = at.get("layer") or ("—" if at.get("outcome") == "passed" else "无法判定")
+        L.append("| %s | %s | %s | %s | %s | %s |" %
+                 (cid, status, layer, at.get("evidence", ""), ds, at.get("note") or ""))
     L.append("")
     L.append("## 3. 候选编辑与门控")
     L.append("| 候选 | 阶段 | 结果 |")
@@ -500,8 +585,25 @@ def write_report(path, run, base_res, attribs, verify, meta):
     sig = verify.get("significant")
     sig_txt = "显著" if sig else ("不显著" if sig is False else "未判（样本不足）")
     L.append("- n=%s（min_n=%s）；%s" % (verify.get("n"), meta["min_n"], sig_txt))
-    L.append("- 类别回退单列：回退类别单独列出不并入总分口径"
-             "（对照论文 LME multi-session、BEAM KU/IE/summarization 回退事实）")
+    L.append("- 全量验证执行：%s（concurrency=%s）" %
+             ("并行（每 worker 独立 adapter 实例，结果按 case_id 顺序确定）"
+              if verify.get("parallel") else "串行",
+              verify.get("concurrency", 1)))
+    L.append("")
+    L.append("### 类别回退单列（v1.1.0 实算）")
+    L.append("| 类别 | n | 平均分 Δ | 平均 token Δ% | 判定 |")
+    L.append("|---|---|---|---|---|")
+    by_cat = verify.get("by_category") or {}
+    if by_cat:
+        for cat, v in sorted(by_cat.items()):
+            L.append("| %s | %s | %s | %s | %s |" %
+                     (cat, v["n"], v["mean_score_delta"],
+                      v["mean_token_delta_pct"],
+                      "回退（单列，不并入总分口径）" if v["regressed"] else "未回退"))
+    else:
+        L.append("| （无分类数据 / 样本不足） | — | — | — | — |")
+    L.append("> 回退类别（类均 Δscore < −0.01）单独披露，不并入总分口径；"
+             "对照论文 LME multi-session、BEAM KU/IE/summarization 回退事实。")
     L.append("")
     L.append("## 5. 采样口径声明（强制）")
     L.append("- EMA 自适应采样（α=%s / ε=%s）使各候选在不同子集上评估，聚合分"
@@ -570,6 +672,26 @@ def _selftest():
           and a3.get("source_session") == "s2",
           "-> %s @ %s" % (a3["layer"], a3.get("source_session")))
 
+    # v1.1.0 回归：答对的 case 不得进入失败归因（旧 bug 把答对算成"回答层"）
+    s_ok = {"case_id": "s-ok", "query": "storage engine",
+            "ground_truth": "the storage engine is sqlite",
+            "sessions": [{"session_id": "s1",
+                          "writes": ["the storage engine is sqlite"]}]}
+    adapter.harness["code"] = "echo"
+    adapter.harness["config"]["sort_by"] = "relevance"  # 检索命中 GT
+    t_ok = adapter.trace(s_ok)
+    score_ok = adapter.scorer(t_ok["answer"], s_ok["ground_truth"])
+    a_ok = attribute_case(
+        s_ok, t_ok, True, lambda texts, g: adapter.gt_present(texts, g),
+        adapter.diff, answer_correct=Run._answer_correct(adapter.scorer, score_ok))
+    check("回归-答对不误判为失败",
+          a_ok.get("outcome") == "passed" and a_ok.get("layer") is None
+          and score_ok >= 0.5,
+          "score=%s outcome=%s layer=%s" % (score_ok, a_ok.get("outcome"),
+                                            a_ok.get("layer")))
+    adapter.harness["config"]["sort_by"] = "recency"
+    adapter.harness["code"] = "empty"  # 恢复缺陷面，避免影响后续断言
+
     # 无 GT → 无法判定
     no_gt = {"case_id": "s-nogt", "query": "x", "ground_truth": None,
              "sessions": [{"session_id": "s1", "writes": ["x y z"]}]}
@@ -597,6 +719,25 @@ def _selftest():
           and "能力缺失" in (a5.get("note") or ""), "-> %s" % a5.get("note"))
     adapter.backend = inner
     adapter.harness["code"] = "empty"
+
+    # v1.1.0 回归：存储护栏——工作目录外的非空路径 fail-closed，不误删真实记忆目录
+    from adapters.ref_base import prepare_store, UnsafeStoreError
+    guard_root = tempfile.mkdtemp(prefix="mht-guard-")
+    outside_dir = os.path.join(guard_root, "real-memory")
+    os.makedirs(outside_dir)
+    sentinel = os.path.join(outside_dir, "kept.txt")
+    with open(sentinel, "w", encoding="utf-8") as fh:
+        fh.write("DO-NOT-DELETE")
+    rejected = False
+    try:
+        prepare_store(outside_dir, os.path.join(guard_root, "work"), False, "dir")
+    except UnsafeStoreError:
+        rejected = True
+    check("回归-外部非空目录拒绝且内容不变",
+          rejected and os.path.exists(sentinel),
+          "rejected=%s sentinel=%s" % (rejected, os.path.exists(sentinel)))
+    prepare_store(outside_dir, os.path.join(guard_root, "work"), True, "dir")
+    check("回归-显式授权后复用不误删", os.path.exists(sentinel))
 
     # 门控：探索期拒绝 prompt-only，不耗正式预算
     cand_prompt = {"id": "c-prompt", "side": "prompts",
@@ -636,6 +777,30 @@ def _selftest():
           adapter.counters["reuses"] >= 1,
           "builds=%s reuses=%s" % (adapter.counters["builds"],
                                    adapter.counters["reuses"]))
+
+    # v1.1.0 回归：并发 vs 串行结果逐项一致 + 分类统计真实产出
+    _fseq = {"n": 0}
+
+    def _fresh():
+        _fseq["n"] += 1
+        return load_adapter(acfg, os.path.join(tmp, "par-w%d" % _fseq["n"]))
+
+    par = Run(adapter, suite, scorer, slbl,
+              {"reuse_rho": 1.0, "B": 6, "min_n": min_n, "concurrency": 4},
+              seed=42, adapter_factory=_fresh)
+    bp, ap, sp, bestp = par.run_loop([cand_prompt, cand_retr, cand_code, cand_combo])
+    vp = par.verify_best(bp, sp, bestp[2] if bestp else None, min_n)
+    check("回归-并发与串行判定一致",
+          vp["verdict"] == verify["verdict"]
+          and vp["mean_score_delta"] == verify["mean_score_delta"]
+          and vp.get("parallel") is True,
+          "serial=%s/%s parallel=%s/%s" %
+          (verify["verdict"], verify["mean_score_delta"],
+           vp["verdict"], vp["mean_score_delta"]))
+    check("回归-分类统计实算非空",
+          bool(vp.get("by_category")) and
+          all("mean_score_delta" in v for v in vp["by_category"].values()),
+          "cats=%s" % list((vp.get("by_category") or {}).keys()))
 
     # 统计：bootstrap / 符号检验（固定数据，可复现）
     ci1 = bootstrap_ci([0.1] * 30, 2000, 42, 0.95)
@@ -799,9 +964,17 @@ def _run_one_form(form, adapter_json, out_dir, seeds=(42, 7, 2026)):
         scorer, slbl = load_scorer(
             acfg, {"method": "deterministic", "seed": seed,
                    "pass_threshold": 0.5}, work)
+        # v1.1.0：并发全量验证的独立实例工厂（每 worker 独立 work_dir，零共享状态）
+        _wseq = {"n": 0}
+
+        def _factory():
+            _wseq["n"] += 1
+            return load_adapter(acfg, os.path.join(work, "verify-w%d" % _wseq["n"]))
+
         run = Run(adapter, cases, scorer, slbl,
-                  {"reuse_rho": 1.0, "B": 6, "min_n": 4, "smoke_n": 3},
-                  seed=seed)
+                  {"reuse_rho": 1.0, "B": 6, "min_n": 4, "smoke_n": 3,
+                   "concurrency": 4},
+                  seed=seed, adapter_factory=_factory)
         base_res, attribs, scored_ids, best = run.run_loop(_dogfood_candidates())
         verify = run.verify_best(base_res, scored_ids,
                                  best[2] if best else None, 4)
@@ -875,8 +1048,9 @@ def _c_group(out_dir):
                 def items_at(self, handle):
                     return inner.items_at(handle)
             return _ND()
-    adapter2 = _NoDiffAdapter({"store_dir": os.path.join(work, "c2-store")},
-                              work_dir=os.path.join(work, "c2"))
+    c2_work = os.path.join(work, "c2")
+    adapter2 = _NoDiffAdapter({"store_dir": os.path.join(c2_work, "mem_store")},
+                              work_dir=c2_work)
     try:
         run2 = Run(adapter2, cases, scorer, slbl,
                    {"reuse_rho": 1.0, "B": 6, "min_n": 4}, seed=42)
@@ -946,12 +1120,44 @@ def _dogfood():
 
 # ---------------------------------------------------------------- run
 
+class InputError(ValueError):
+    """输入文件不存在 / JSON 损坏 / 结构不符 → 带修正指引的友好错误（v1.1.0）。"""
+    pass
+
+
+def _load_json_file(path, label, hint):
+    """加载 JSON 输入；失败给出「哪错了 + 怎么改」，不裸抛 traceback。"""
+    if not path or not os.path.isfile(path):
+        raise InputError("[输入错误] %s 文件不存在或不是文件：%r\n修正：%s"
+                         % (label, path, hint))
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except json.JSONDecodeError as e:
+        raise InputError("[输入错误] %s 不是合法 JSON（第 %d 行第 %d 列：%s）\n修正：%s"
+                         % (label, e.lineno, e.colno, e.msg, hint))
+    except OSError as e:
+        raise InputError("[输入错误] %s 读取失败：%s\n修正：%s" % (label, e, hint))
+
+
 def _run_cli(args):
-    with open(args.adapter, encoding="utf-8") as f:
-        acfg = json.load(f)
-    with open(args.cases, encoding="utf-8") as f:
-        cdata = json.load(f)
+    acfg = _load_json_file(args.run, "适配器 adapter",
+                           "参考 templates/adapter-example-file-git.json（B1）"
+                           "或 adapter-example-db-snapshot.json（B2）")
+    if not isinstance(acfg, dict) or "implement" not in acfg:
+        raise InputError("[输入错误] 适配器缺少 implement 段（声明 module/class/init）\n"
+                         "修正：参照 templates/adapter-example-*.json 的 implement 结构")
+    cdata = _load_json_file(args.cases, "用例集 cases",
+                            "参考 templates/example-run/cases.json：需含 cases 数组，"
+                            "每例含 case_id/query/ground_truth/sessions")
     cases = cdata["cases"] if isinstance(cdata, dict) and "cases" in cdata else cdata
+    if not isinstance(cases, list) or not cases:
+        raise InputError("[输入错误] 用例集为空或不是 cases 数组\n修正：至少提供 1 个含 "
+                         "case_id/query/ground_truth/sessions 的用例")
+    for i, c in enumerate(cases):
+        if not isinstance(c, dict) or not all(k in c for k in ("case_id", "query")):
+            raise InputError("[输入错误] 第 %d 个用例缺 case_id 或 query\n"
+                             "修正：每例至少含 case_id/query/ground_truth/sessions" % (i + 1))
     min_n = (cdata.get("min_n") if isinstance(cdata, dict) else None) \
         or args.budget_min_n
     out_dir = args.out or os.getcwd()
@@ -981,12 +1187,27 @@ def _run_cli(args):
         llm_note = "Agnes 已用（model=agnes-3.0-flash，密钥未落盘）"
     candidates = []
     if args.candidates:
-        with open(args.candidates, encoding="utf-8") as f:
-            c2 = json.load(f)
+        c2 = _load_json_file(args.candidates, "候选编辑 candidates",
+                             "参考 templates/example-run/candidates.json："
+                             "需含 candidates 数组，每例含 id/side/edit")
         candidates = c2["candidates"] if isinstance(c2, dict) else c2
+        if not isinstance(candidates, list):
+            raise InputError("[输入错误] candidates 必须是数组\n修正：参照 "
+                             "templates/example-run/candidates.json 结构")
     cfg = {k: v for k, v in (acfg.get("cost") or {}).items() if v is not None}
-    cfg["B"] = args.budget or (acfg.get("budget") or {}).get("B", DEFAULTS["B"])
-    run = Run(adapter, cases, scorer, slbl, cfg, seed=args.seed)
+    budget_cfg = acfg.get("budget") or {}
+    cfg["B"] = args.budget or budget_cfg.get("B", DEFAULTS["B"])
+    cfg["concurrency"] = max(1, int(budget_cfg.get("concurrency", DEFAULTS["concurrency"])))
+
+    # v1.1.0：并发全量验证的独立实例工厂（每 worker 独立 work_dir）
+    _wseq = {"n": 0}
+
+    def _factory():
+        _wseq["n"] += 1
+        return load_adapter(acfg, os.path.join(work, "verify-w%d" % _wseq["n"]))
+
+    run = Run(adapter, cases, scorer, slbl, cfg, seed=args.seed,
+              adapter_factory=_factory)
     base_res, attribs, scored_ids, best = run.run_loop(candidates)
     if not candidates:
         verify = {"verdict": "无法判定",
@@ -1035,13 +1256,21 @@ def main():
         return _purity_check()
     if a.run:
         if not a.cases:
-            print("error: --run 需要 cases 参数")
+            print("[输入错误] --run 需要用例集作为位置参数（不是 --cases）\n"
+                  "修正：python harness_tune.py --run adapter.json cases.json "
+                  "[--candidates c.json] [--scorer s.json] [--out DIR]\n"
+                  "成套可跑样例见 templates/example-run/")
             return 2
         a.scrorer_cfg = None
         if a.scorer:
-            with open(a.scorer, encoding="utf-8") as f:
-                a.scrorer_cfg = json.load(f)
-        return _run_cli(a)
+            a.scrorer_cfg = _load_json_file(a.scorer, "打分器 scorer",
+                                            "参考 templates/scorer.schema.json")
+        try:
+            return _run_cli(a)
+        except (InputError, ValueError) as e:
+            # UnsafeStoreError 继承 ValueError：工作目录外的非空存储被拒，此处友好收口
+            print(str(e))
+            return 2
     ap.print_help()
     return 0
 

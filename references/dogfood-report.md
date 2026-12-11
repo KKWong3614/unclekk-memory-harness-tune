@@ -1,5 +1,15 @@
 # dogfood 报告（HoMe 通用版 · unclekk-memory-harness-tune）
 
+## v1.1.0 复验注记（2026-12-11，KK 本机 Windows / Python 3.13.14）
+
+针对 SkillHub 评测报告（4.6/5）改进后本机复跑，全部通过：
+
+- `--selftest` **26/26 PASS**（v1.0 为 21/21；新增：答对不误判、存储护栏拒绝/授权复用、并发与串行结果一致、分类统计实算）。
+- `--dogfood` B1+B2 × 3 seeds（42/7/2026）全「调优成功」，逐项一致：Δscore=0.34、Δtok=−32.9%、归因检索层=5/9 构建层=1/9、门控拒绝=1、正式评估=3/6；C1/C2/C3 全 fail-closed；纯净性 CLEAN；`universal=true`。
+- `--purity-check` CLEAN；真实 `--run templates/example-run/*` 闭环通（n=5<min_n=30 → 正确判「证据不足」，分类别 Δ 实算产出，报告含并发口径）。
+- 与 v1.0 数值一致的结论：归因收敛、双后端一致性、fail-closed 三态均未被改进破坏。差异：构建/复用计数 9/25→9/16（并发全量验证改用独立 adapter 实例，计数口径分离，属预期）。
+- 本注记只记录本机实跑事实；下方为 v1.0.0 由 hermes 代执行的原始报告，保留不改。
+
 > 执行方式：codex 会话 shell 无法启动（logon 1920），全部实跑委托 hermes 代执行
 > （任务链：第三单 t-…125844 → 第四单 t-…130837 → 第五单 t-…131323，2026-12-05），
 > 运行环境 Python 3.12（hermes 实跑用 python3.12，PYTHONHOME/PYTHONPATH 置空）。

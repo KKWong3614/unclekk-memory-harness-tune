@@ -2,7 +2,7 @@
 
 > 性质：**工程实现，非论文结论**。论文只在 ReMe 一个记忆系统上实证；
 > 本契约是把方法抽象成可替换接口的工程外推，跨 agent 通用性**未被论文证明**。
-> 版本：v1.0.0 ｜ 2026-12-05
+> 版本：v1.1.0 ｜ 2026-12-11（契约四能力接口未变；新增 `allow_existing_store` 初始化项用于复用现成存储，防误删）
 
 ## 1. 契约目标
 
@@ -26,20 +26,24 @@
 {
   "adapter": "file-snapshot",          // 形态标识（自定，仅标签）
   "implement": {
-    "snapshot": {"module": "pkg", "class": "Cls", "init": {}},  // 动态加载
-    "diff":     {"module": "pkg", "class": "Cls", "init": {}},  // 可缺省
-    "trace":    {"module": "pkg", "class": "Cls", "init": {}},
-    "edit":     {"module": "pkg", "class": "Cls", "init": {}},
-    "score":    {"module": "pkg", "class": "Cls", "init": {}}   // 可缺省 → fail-closed
+    "module_path": "scripts/adapters", // 实现模块搜索路径（可缺省）
+    "adapter": {
+      "module": "ref_file_snapshot",   // 动态加载的模块（四能力由一个类统一提供）
+      "class": "FileSnapshotAdapter",
+      "init": {"store_dir": "{work_dir}/mem_store"}  // 存储路径必须在 work_dir 内
+    }
   },
   "capabilities": ["snapshot", "diff", "trace", "edit", "score"],
-  "budget": {"B": 6, "concurrency": 28},
+  "budget": {"B": 6, "concurrency": 4}, // concurrency>1 → 全量验证并发（每 worker 独立实例）
   "cost": {"alpha_ema": 0.3, "epsilon_uniform": 0.2, "reuse_rho": 0.6}
 }
 ```
 
 - `capabilities` 必须如实声明；脚本按声明走能力探测，缺哪报哪（不猜）。
 - 成本参数可被配置文件覆盖；缺省值 = 论文实验值（α=0.3 / ε=0.2 / ρ=0.6 / B=6）。
+- **存储安全（v1.1.0）**：`init.store_dir` / `init.db_path` 若在工作目录外且目录非空，
+  默认 fail-closed 拒绝（防误删真实记忆目录）；路径用 `{work_dir}/...` 占位落在隔离工作区。
+  确需复用现成存储时显式加 `"allow_existing_store": true`，此时不删除任何既有内容。
 - **红线**：配置文件里的专有系统名（版本管理后端 / 框架 CLI / 固定模型名）仅作示例；
   主脚本内 grep 不得出现这些字符串。
 

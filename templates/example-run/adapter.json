@@ -1,0 +1,19 @@
+{
+  "_doc": "可直接跑的 B1 文件快照型适配器样例。store_dir 用 {work_dir} 占位，落在 --out 的隔离工作区内，不会触碰真实记忆目录。",
+  "adapter": "file-snapshot",
+  "form": "B1-file-snapshot",
+  "implement": {
+    "module_path": "scripts/adapters",
+    "adapter": {
+      "module": "ref_file_snapshot",
+      "class": "FileSnapshotAdapter",
+      "init": {
+        "store_dir": "{work_dir}/mem_store"
+      }
+    }
+  },
+  "scorer": {"method": "deterministic", "seed": 42, "pass_threshold": 0.5, "rubric": "deterministic-f1"},
+  "capabilities": ["snapshot", "diff", "trace", "edit", "score"],
+  "budget": {"B": 6, "concurrency": 4},
+  "cost": {"alpha_ema": 0.3, "epsilon_uniform": 0.2, "reuse_rho": 1.0}
+}

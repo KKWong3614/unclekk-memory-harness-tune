@@ -1,0 +1,8 @@
+{
+  "_doc": "候选编辑样例：c-prompt 是 prompt-only（探索期会被门控拒绝，不耗预算）；c-relevance / c-topk4 改信息流（结构探索，可通过门控）。",
+  "candidates": [
+    {"id": "c-prompt", "side": "prompts", "edit": {"template": "Answer strictly from retrieved memory:"}},
+    {"id": "c-relevance", "side": "config", "edit": {"sort_by": "relevance"}},
+    {"id": "c-topk4", "side": "config", "edit": {"top_k": 4}}
+  ]
+}

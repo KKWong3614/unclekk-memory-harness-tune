@@ -237,7 +237,72 @@ class DeterministicScorer:
         return s is not None and s >= self.pass_threshold
 
 
+class UnsafeStoreError(ValueError):
+    """存储路径位于工作目录之外且非空，未经显式授权 → 拒绝，防误删真实记忆目录（v1.1.0）。"""
+    pass
+
+
+def _is_within(path, parent):
+    p, q = os.path.abspath(path), os.path.abspath(parent)
+    try:
+        return p == q or os.path.commonpath([p, q]) == q
+    except (ValueError, OSError):
+        return False
+
+
+def prepare_store(path, work_dir, allow_existing=False, kind="dir"):
+    """准备存储路径，fail-closed 防误删真实记忆目录（v1.1.0 新增）。
+
+    安全规则：
+      - 路径在 work_dir 内（本技能隔离工作区）→ 允许重建（清理后新建）。
+      - 路径在 work_dir 外：不存在/空 → 允许创建（无删除动作）；
+        非空且 allow_existing=True → 复用，绝不删除内容；
+        非空且未授权 → UnsafeStoreError（给修正指引）。
+    kind="dir"→目录；kind="file"→单文件（如 sqlite）。
+    """
+    target = os.path.abspath(path)
+    work = os.path.abspath(work_dir or os.getcwd())
+    inside = _is_within(target, work)
+    if kind == "dir":
+        exists = os.path.isdir(target)
+        nonempty = exists and bool(os.listdir(target))
+    else:
+        exists = os.path.isfile(target)
+        nonempty = exists and os.path.getsize(target) > 0
+
+    if inside:
+        if kind == "dir":
+            if os.path.isdir(target):
+                shutil.rmtree(target, ignore_errors=True)
+            os.makedirs(target, exist_ok=True)
+        else:
+            if os.path.exists(target):
+                os.remove(target)
+            parent = os.path.dirname(target)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+        return target
+
+    if nonempty:
+        if allow_existing:
+            if kind == "dir":
+                os.makedirs(target, exist_ok=True)
+            return target  # 显式授权复用：不删除、不触碰既有内容
+        raise UnsafeStoreError(
+            "拒绝触碰工作目录外的非空存储路径：%s\n"
+            "修正：把 store_dir/db_path 配到 work_dir 内的隔离子目录"
+            "（如 {work_dir}/mem_store），或确认复用现成存储时显式设 "
+            "allow_existing_store=true（此时不会删除任何内容）。" % target)
+    if kind == "dir":
+        os.makedirs(target, exist_ok=True)
+    else:
+        parent = os.path.dirname(target)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+    return target
+
+
 def snapshot_dir_free(path):
-    if os.path.isdir(path):
-        shutil.rmtree(path, ignore_errors=True)
-    os.makedirs(path, exist_ok=True)
+    """兼容旧调用：无 work_dir 上下文时按 dir 准备（v1.1.0 起不再无条件 rmtree 任意路径）。"""
+    return prepare_store(path, os.path.dirname(os.path.abspath(path)) or os.getcwd(),
+                         allow_existing=False, kind="dir")

@@ -10,16 +10,15 @@ import json
 import os
 import sqlite3
 
-from ref_base import BaseAdapter, DeterministicScorer
+from ref_base import BaseAdapter, DeterministicScorer, prepare_store
 
 
 class DbBackend:
     """DB 版本行快照：version 自增 + 每快照状态 + 区间变更日志。"""
 
-    def __init__(self, db_path, table="memory_items", version_col="version"):
-        if os.path.exists(db_path):
-            os.remove(db_path)
-        self.db_path = db_path
+    def __init__(self, db_path, table="memory_items", version_col="version",
+                 work_dir=None, allow_existing=False):
+        self.db_path = prepare_store(db_path, work_dir, allow_existing, "file")
         self.table = table
         self.version_col = version_col
         self.conn = sqlite3.connect(db_path)
@@ -106,7 +105,9 @@ class DbSnapshotAdapter(BaseAdapter):
         return DbBackend(self.init_cfg.get("db_path")
                          or os.path.join(self.work_dir, "mem_store.sqlite"),
                          self.init_cfg.get("table", "memory_items"),
-                         self.init_cfg.get("version_col", "version"))
+                         self.init_cfg.get("version_col", "version"),
+                         work_dir=self.work_dir,
+                         allow_existing=bool(self.init_cfg.get("allow_existing_store")))
 
     def _make_scorer(self):
         return DeterministicScorer()
